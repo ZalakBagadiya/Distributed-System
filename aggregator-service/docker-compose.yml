@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: laravel_app_aggregator
+    working_dir: /var/www
+    volumes:
+      - .:/var/www
+    networks:
+      - default
+      - shared
+
+  consumer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: laravel_aggregator_consumer
+    working_dir: /var/www
+    volumes:
+      - .:/var/www
+    networks:
+      - default
+      - shared
+    command: ["sh", "-c", "php artisan config:clear && php artisan kafka:consume"]
+    restart: unless-stopped
+    depends_on:
+      - app
+
+  webserver:
+    image: nginx:alpine
+    container_name: laravel_aggregator_service
+    ports:
+      - "8002:80"
+    volumes:
+      - .:/var/www
+      - ./docker/nginx:/etc/nginx/conf.d
+    depends_on:
+      - app
+    networks:
+      - default
+      - shared
+
+networks:
+  shared:
+    external: true
+    name: distributed_shared

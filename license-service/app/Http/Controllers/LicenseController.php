@@ -46,4 +46,47 @@ class LicenseController extends Controller
 
         return response()->json($licenses);
     }
+
+    public function store(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'user_id' => 'required|integer',
+            'course_name' => 'required|string|max:255',
+            'progress' => 'sometimes|integer|min:0|max:100',
+            'status' => 'sometimes|in:not_started,in_progress,completed',
+            'enrolled_at' => 'sometimes|date',
+            'completed_at' => 'sometimes|nullable|date',
+        ]);
+
+        $license = License::create($validated);
+
+        return response()->json($license, 201);
+    }
+
+    public function show(License $license): JsonResponse
+    {
+        return response()->json($license);
+    }
+
+    public function update(Request $request, License $license): JsonResponse
+    {
+        $validated = $request->validate([
+            'course_name' => 'sometimes|string|max:255',
+            'progress' => 'sometimes|integer|min:0|max:100',
+            'status' => 'sometimes|in:not_started,in_progress,completed',
+            'enrolled_at' => 'sometimes|date',
+            'completed_at' => 'sometimes|nullable|date',
+        ]);
+
+        $license->update($validated);
+
+        return response()->json($license);
+    }
+
+    public function destroy(License $license): JsonResponse
+    {
+        $license->delete();
+
+        return response()->json(null, 204);
+    }
 }

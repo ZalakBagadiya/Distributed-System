@@ -2,8 +2,11 @@
 
 namespace App\Models;
 
+use App\Observers\LicenseObserver;
+use Illuminate\Database\Eloquent\Attributes\ObservedBy;
 use Illuminate\Database\Eloquent\Model;
 
+#[ObservedBy(LicenseObserver::class)]
 class License extends Model
 {
     protected $fillable = [
