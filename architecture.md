@@ -22,33 +22,34 @@
 │     Web: 5 req/s per IP (burst 10)                           │
 └──────┬──────────────────┬──────────────────┬─────────────────┘
        │                  │                  │
-┌──────▼──────┐   ┌───────▼──────┐   ┌──────▼───────────────┐
-│ User Service │   │License Service│   │ Aggregator Service   │
-│   (REST)     │   │   (REST)     │   │      Port 8002       │
-│  Port 8000   │   │  Port 8001   │   │                      │
-│              │   │              │   │  Reads from local    │
-│  CRUD API:   │   │  CRUD API:   │   │  user_progress table │
-│  GET /users  │   │  GET /licenses│   │  (SQLite)            │
-│  POST /users │   │  POST /licenses│  │                      │
-│  PUT /users  │   │  PUT /licenses │  │  Endpoints:          │
-│  DELETE /users│  │  DELETE /licenses│ │  /api/reports/progress│
-│              │   │              │   │  /api/health          │
-│  Produces:   │   │  Produces:   │   │                      │
-│  UserCreated │   │LicenseCreated│   │  Consumes all events │
-│  UserUpdated │   │LicenseUpdated│   │  via kafka:consume   │
-│  UserDeleted │   │LicenseDeleted│   │  artisan command     │
-│              │   │LicenseProgress│  │                      │
-│              │   │  Changed     │   │  Backfill command:   │
-│              │   │LicenseStatus │   │  backfill:user-      │
-│              │   │  Changed     │   │  progress            │
-└──────┬───────┘   └───────┬──────┘   └──────▲───────────────┘
-       │                   │                 │
-┌──────▼──────┐   ┌────────▼─────┐           │
-│  Users DB   │   │  Licenses DB  │           │
-│  (MySQL)    │   │   (MySQL)     │           │
-└─────────────┘   └──────────────┘           │
-                                              │
-       ┌──────────────────────────────────────┘
+┌──────▼──────┐   ┌───────▼──────┐   ┌──────▼───────────────────────┐
+│ User Service │   │License Service│   │     Aggregator Service       │
+│   (REST)     │   │   (REST)     │   │        Port 8002             │
+│  Port 8000   │   │  Port 8001   │   │                              │
+│              │   │              │   │  ┌─────────────────────────┐  │
+│  CRUD API:   │   │  CRUD API:   │   │  │   Redis Cache           │  │
+│  GET /users  │   │  GET /licenses│   │  │   (response caching)    │  │
+│  POST /users │   │  POST /licenses│  │  │   TTL: 60s              │  │
+│  PUT /users  │   │  PUT /licenses │  │  │   Version-based keys    │  │
+│  DELETE /users│  │  DELETE /licenses│ │  └─────────┬───────────────┘  │
+│              │   │              │   │              │                │
+│  Produces:   │   │  Produces:   │   │  ┌───────────▼─────────────┐  │
+│  UserCreated │   │LicenseCreated│   │  │   Elasticsearch         │  │
+│  UserUpdated │   │LicenseUpdated│   │  │   (full-text search)    │  │
+│  UserDeleted │   │LicenseDeleted│   │  │   Index: user_progress  │  │
+│              │   │LicenseProgress│  │  └───────────┬─────────────┘  │
+│              │   │  Changed     │   │              │                │
+│              │   │LicenseStatus │   │  ┌───────────▼─────────────┐  │
+│              │   │  Changed     │   │  │   SQLite (source of     │  │
+│              │   │              │   │  │   truth) user_progress   │  │
+└──────┬───────┘   └───────┬──────┘   │  └─────────────────────────┘  │
+       │                   │          │                              │
+┌──────▼──────┐   ┌────────▼─────┐   │  Kafka consumer writes to:   │
+│  Users DB   │   │  Licenses DB  │   │  SQLite → ES → invalidate   │
+│  (MySQL)    │   │   (MySQL)     │   │  Redis cache                 │
+└─────────────┘   └──────────────┘   └──────▲───────────────────────┘
+                                             │
+       ┌─────────────────────────────────────┘
        │
 ┌──────┴─────────────────────────────────────────────────────┐
 │                    Apache Kafka (KRaft)                     │
@@ -76,15 +77,19 @@ Data Flow:
 
 1. WRITE PATH (Event-Driven)
    User/License Service → Model Observer → Kafka Producer
-   → Kafka Topic → Aggregator Consumer → user_progress table (SQLite)
+   → Kafka Topic → Aggregator Consumer → SQLite → Elasticsearch
+   → Redis cache invalidated (version increment)
 
-2. READ PATH (Fast, Local)
-   Frontend → API Gateway → Aggregator → SELECT from user_progress
-   (No cross-service HTTP calls on reads)
+2. READ PATH (Cached + Search)
+   Frontend → API Gateway → Aggregator
+   → Check Redis cache (version-based key, 60s TTL)
+   → Cache HIT: return cached JSON
+   → Cache MISS: query Elasticsearch → cache result → return
+   → ES DOWN: fallback to SQLite query (uncached)
 
 3. INITIAL SYNC
    php artisan backfill:user-progress
-   (One-time HTTP fetch from User + License services to populate table)
+   (HTTP fetch from User + License services → SQLite → Elasticsearch)
 
 Docker Network: distributed_shared
 ───────────────────────────────────
@@ -94,6 +99,8 @@ Docker Network: distributed_shared
   laravel_nginx            (8001)  ← License Service
   laravel_aggregator_service (8002)
   laravel_aggregator_consumer       ← Kafka consumer process
+  aggregator_redis                  ← Redis cache
+  aggregator_elasticsearch (9200)   ← Elasticsearch
   kafka                    (9092)
   kafka-ui                 (8092)
 
@@ -105,3 +112,7 @@ Key Design Decisions:
 - KRaft mode (no Zookeeper) for simpler Kafka deployment
 - Materialized view pattern: user_progress denormalizes user + license data
 - Fallback HTTP fetch in consumer when user info is missing (race condition handling)
+- Elasticsearch for full-text search (wildcard queries on name, email, course)
+- Redis caching with version-based invalidation (no stale data after Kafka events)
+- SQLite remains source of truth; ES is the search layer; Redis is the cache layer
+- Graceful degradation: if ES is down, controller falls back to SQLite queries

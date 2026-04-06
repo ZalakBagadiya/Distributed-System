@@ -4,6 +4,8 @@ namespace App\Console\Commands;
 
 use App\Models\UserProgress;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
 class BackfillUserProgress extends Command
@@ -73,6 +75,12 @@ class BackfillUserProgress extends Command
         }
 
         $this->info('Backfill complete. Rows: ' . UserProgress::count());
+
+        $this->info('Re-indexing Elasticsearch...');
+        Artisan::call('es:setup', ['--fresh' => true], $this->output);
+
+        Cache::increment('progress_report:version');
+        $this->info('Cache invalidated.');
 
         return self::SUCCESS;
     }

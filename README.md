@@ -8,11 +8,16 @@ This project is a distributed system composed of Laravel microservices, each run
 |-----------------------|-------------|------------|------------|--------------------------------------|
 | **user-service**       | 8.3         | 8000       | 3307       | User management (CRUD)              |
 | **license-service**    | 8.4         | 8001       | 3306       | License/course management           |
-| **aggregator-service** | 8.3         | 8002       | —          | BFF — merges user + license data    |
+| **aggregator-service** | 8.3         | 8002       | —          | Event-driven aggregator with ES + Redis |
 | **frontend**           | —           | 3000       | —          | Vue.js SPA (Progress Report UI)     |
 | **api-gateway**        | —           | 8080       | —          | Nginx reverse proxy (entry point)   |
+| **kafka**              | —           | 9092       | —          | Apache Kafka (KRaft mode)           |
+| **kafka-ui**           | —           | 8092       | —          | Kafka management UI                 |
+| **elasticsearch**      | —           | 9200       | —          | Full-text search engine             |
+| **redis**              | —           | —          | —          | Response caching layer              |
+| **kibana**             | —           | 5601       | —          | Elasticsearch UI (data exploration) |
 
-Each microservice has its own Nginx web server. User and License services have MySQL 8.0 databases. The Aggregator service is stateless (no database). The API Gateway acts as the single entry point, routing requests to the appropriate service.
+Each microservice has its own Nginx web server. User and License services have MySQL 8.0 databases. The Aggregator service maintains a materialized `user_progress` table (SQLite) populated via Kafka events, with Elasticsearch for search and Redis for response caching. The API Gateway acts as the single entry point, routing requests to the appropriate service.
 
 ---
 
@@ -71,6 +76,11 @@ docker network create distributed_shared
 
 ### 4. Build and Start the Services
 
+**Kafka (start first):**
+```bash
+docker compose -f docker-compose.kafka.yml up -d
+```
+
 **User Service:**
 ```bash
 cd user-service
@@ -83,7 +93,7 @@ cd license-service
 docker compose up -d --build
 ```
 
-**Aggregator Service:**
+**Aggregator Service (includes Redis, Elasticsearch, Kafka consumer):**
 ```bash
 cd aggregator-service
 docker compose up -d --build
@@ -123,7 +133,11 @@ docker exec -it laravel_app_license php artisan migrate
 ```bash
 docker exec -it laravel_app_aggregator composer install
 docker exec -it laravel_app_aggregator php artisan key:generate
+docker exec -it laravel_app_aggregator php artisan migrate
+docker exec -it laravel_app_aggregator php artisan backfill:user-progress
 ```
+
+The `backfill:user-progress` command fetches data from User and License services via HTTP, populates the SQLite table, indexes into Elasticsearch, and invalidates the Redis cache.
 
 ---
 
@@ -140,6 +154,9 @@ All traffic should go through the **API Gateway** at `http://localhost:8080`.
 | Progress Report (HTML)| http://localhost:8000/progress-report  | http://localhost:8080/progress-report      |
 | Service Health Check | http://localhost:8002/api/health        | http://localhost:8080/api/health           |
 | Gateway Health       | —                                       | http://localhost:8080/health               |
+| Kafka UI             | http://localhost:8092                   | —                                          |
+| Elasticsearch        | http://localhost:9200                   | —                                          |
+| Kibana               | http://localhost:5601                   | —                                          |
 
 ---
 
@@ -187,9 +204,9 @@ CORS is enabled on all `/api/*` routes with:
 
 ---
 
-## Aggregator Service (BFF)
+## Aggregator Service
 
-The Aggregator Service is a stateless Backend-for-Frontend that consolidates data from the User Service and License Service into unified API responses.
+The Aggregator Service maintains a materialized view of user + license data, populated via Kafka events. It uses Elasticsearch for full-text search and Redis for response caching.
 
 ### Endpoints
 
@@ -214,18 +231,27 @@ The Aggregator Service is a stateless Backend-for-Frontend that consolidates dat
 ### Data Flow
 
 ```
-Client Request
-    ↓
-API Gateway (:8080/api/reports/progress)
-    ↓
-Aggregator Service (:8002)
-    ├── GET → User Service (:8000/api/users)
-    └── GET → License Service (:8001/api/licenses)
-    ↓
-Merge user + license data
-    ↓
-JSON Response
+WRITE PATH (Event-Driven):
+  User/License Service → Kafka → Aggregator Consumer
+  → SQLite (source of truth) → Elasticsearch (search index)
+  → Redis cache invalidated
+
+READ PATH (Cached + Search):
+  Client → API Gateway → Aggregator
+  → Redis cache check (version-based key, 60s TTL)
+  → Cache HIT: return cached JSON
+  → Cache MISS: Elasticsearch query → cache → return
+  → ES DOWN: fallback to SQLite (uncached)
 ```
+
+### Artisan Commands
+
+| Command                        | Description                                          |
+|--------------------------------|------------------------------------------------------|
+| `kafka:consume`                | Long-running Kafka consumer (runs in Docker container)|
+| `backfill:user-progress`       | One-time HTTP sync from User + License services → SQLite → ES |
+| `es:setup`                     | Create/recreate Elasticsearch index and index all data|
+| `es:setup --fresh`             | Delete and recreate ES index from scratch            |
 
 ### Health Check Response
 
@@ -238,6 +264,48 @@ JSON Response
   }
 }
 ```
+
+---
+
+## Event-Driven Architecture (Kafka)
+
+User and License services emit events via Model Observers whenever data is created, updated, or deleted. The Aggregator consumes these events to maintain its local materialized view.
+
+### Events
+
+| Service         | Event                  | Topic           | Trigger                    |
+|-----------------|------------------------|-----------------|----------------------------|
+| User Service    | `UserCreated`          | `user-events`   | User created               |
+| User Service    | `UserUpdated`          | `user-events`   | User updated               |
+| User Service    | `UserDeleted`          | `user-events`   | User deleted               |
+| License Service | `LicenseCreated`       | `license-events` | License created            |
+| License Service | `LicenseUpdated`       | `license-events` | License updated            |
+| License Service | `LicenseDeleted`       | `license-events` | License deleted            |
+| License Service | `LicenseProgressChanged`| `license-events`| Progress field changed     |
+| License Service | `LicenseStatusChanged` | `license-events` | Status field changed       |
+
+### Caching Strategy (Redis)
+
+- Cache key format: `progress_report:v{version}:{md5(params)}`
+- TTL: 60 seconds
+- Invalidation: version counter incremented on every Kafka event
+- Old cache entries expire naturally via TTL
+
+### Kibana (Elasticsearch UI)
+
+Kibana is available at `http://localhost:5601` for exploring and visualizing Elasticsearch data.
+
+1. Go to **Management → Stack Management → Data Views**
+2. Create a data view with index pattern `user_progress`
+3. Go to **Discover** to browse, search, and filter documents
+4. Use **Dev Tools** to run raw Elasticsearch queries
+
+### Search Strategy (Elasticsearch)
+
+- Index: `user_progress` with text+keyword mappings
+- Wildcard queries for partial match on name, email, course
+- Term queries for exact match on status
+- Graceful degradation: falls back to SQLite if ES is unavailable
 
 ---
 
